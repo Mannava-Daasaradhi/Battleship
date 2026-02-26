@@ -1,150 +1,263 @@
 # ============================================================
-#  pdf_bot.py
-#  Probability Density Function attacker — the mathematical
-#  near-optimal Battleship AI.
+#  pdf_bot.py  —  ULTIMATE VERSION
 #
-#  After every shot it asks: "given all hits and misses so far,
-#  where is each remaining ship most likely to be?"
+#  Integrates all three layers for near-perfect Battleship attack:
 #
-#  Algorithm:
-#    1. For each unsunk ship, enumerate ALL valid positions
-#       consistent with current board state (no misses, all
-#       visible hits covered)
-#    2. Build heatmap: count how many valid configs include each cell
-#    3. Shoot the highest-probability unknown cell
+#  LAYER 1 — Exact Joint PDF (exact_pdf.py)
+#    ≤3 ships : always exact  (~ms)
+#    4 ships  : exact with 80ms budget, fallback to approximate
+#    5 ships  : approximate (per-ship independent with constraints)
 #
-#  This is provably near-optimal and requires ZERO training.
+#  LAYER 2 — Information-Theoretic Lookahead (lookahead.py)
+#    For top-K candidates, simulate both outcomes and pick the
+#    shot that minimizes expected remaining configurations.
+#    ~5-40ms overhead. Used when ≤4 ships remain.
+#
+#  LAYER 3 — Heuristic Refinements (this file)
+#    Parity filtering (hunt mode)
+#    Sunk-adjacency exclusion (via bitboard.py)
+#    Hit-chain directional inference (target mode)
+#    Beta-boost along confirmed hit axis
+#
+#  MODE SELECTION (automatic):
+#    5 ships + HUNT mode  -> approximate PDF + parity filter
+#    5 ships + TARGET mode -> approximate PDF + directional inference
+#    <=4 ships             -> exact PDF + lookahead
+#    <=2 ships             -> exact PDF + lookahead (trivially fast)
 # ============================================================
 
 import numpy as np
 import config
-from bitboard import ship_bits, cell_bit, TOTAL, BOARD
+from bitboard import ship_bits, TOTAL, BOARD, SHIPS
+from exact_pdf import compute_exact_heatmap
 
-SHIPS = config.SHIPS
 
-
-# ── Core heatmap computation ─────────────────────────────────
-def compute_heatmap(hit_bits, miss_bits, shots_bits,
-                    remaining_ship_lens, alive_hit_bits):
+# ── Parity mask ───────────────────────────────────────────────
+def compute_parity_mask(remaining_ship_lens, shots_bits, excluded_bits=0):
     """
-    Compute probability heatmap for remaining ships.
-
-    Parameters
-    ----------
-    hit_bits          : int  — cells that are confirmed hits (not yet sunk)
-    miss_bits         : int  — cells that are confirmed misses
-    shots_bits        : int  — all cells fired at
-    remaining_ship_lens : list[int] — lengths of ships not yet sunk
-    alive_hit_bits    : int  — hit cells from ships still alive (must be covered)
-
-    Returns
-    -------
-    heatmap : (10, 10) float32 ndarray — higher = more likely to contain a ship
+    Theorem (parity coverage): every valid ship placement of length L >= k
+    intersects at least one cell where (r+c) % k == 0.
+    Therefore in HUNT mode, restricting shots to parity cells loses
+    zero information. With k=2, halves expected hunt-mode shots.
     """
-    heatmap = np.zeros(TOTAL, dtype=np.float32)
+    if not remaining_ship_lens:
+        return np.ones((BOARD, BOARD), dtype=bool)
 
-    # Unknown cells = not yet shot
-    unknown_bits = (~shots_bits) & ((1 << TOTAL) - 1)
+    k = min(remaining_ship_lens)
+    mask    = np.zeros((BOARD, BOARD), dtype=bool)
+    blocked = shots_bits | excluded_bits
+
+    for r in range(BOARD):
+        for c in range(BOARD):
+            if not (blocked & (1 << (r * BOARD + c))) and (r + c) % k == 0:
+                mask[r, c] = True
+    return mask
+
+
+# ── Hit cluster analysis ──────────────────────────────────────
+def analyse_hit_clusters(unsunk_hit_bits):
+    """
+    Connected components of unsunk hit cells.
+    Determines orientation (H/V/unknown) for directional inference.
+    """
+    if unsunk_hit_bits == 0:
+        return []
+
+    hit_cells = []
+    tmp = unsunk_hit_bits
+    while tmp:
+        lsb = tmp & (-tmp)
+        hit_cells.append(divmod(lsb.bit_length() - 1, BOARD))
+        tmp &= tmp - 1
+
+    visited  = set()
+    clusters = []
+    cell_set = set(hit_cells)
+
+    for start in hit_cells:
+        if start in visited:
+            continue
+        component = []
+        queue = [start]
+        visited.add(start)
+        while queue:
+            r, c = queue.pop()
+            component.append((r, c))
+            for dr, dc in [(-1,0),(1,0),(0,-1),(0,1)]:
+                nb = (r+dr, c+dc)
+                if nb in cell_set and nb not in visited:
+                    visited.add(nb)
+                    queue.append(nb)
+
+        rows = [r for r, _ in component]
+        cols = [c for _, c in component]
+
+        orientation = 'unknown'
+        if len(component) >= 2:
+            if min(rows) == max(rows):
+                orientation = 'H'
+            elif min(cols) == max(cols):
+                orientation = 'V'
+
+        clusters.append({'cells': component, 'orientation': orientation})
+
+    return clusters
+
+
+# ── Approximate heatmap (5-ship fallback) ────────────────────
+def compute_heatmap(hit_bits, miss_bits, shots_bits, excluded_bits,
+                    remaining_ship_lens, unsunk_hit_bits,
+                    directional_beta=None):
+    """
+    Per-ship independent approximation with directional inference.
+    Used when exact enumeration is too expensive (5 ships remaining).
+    """
+    if directional_beta is None:
+        directional_beta = getattr(config, 'PDF_DIRECTIONAL_BETA', 2.0)
+
+    heatmap   = np.zeros(TOTAL, dtype=np.float32)
+    blocked   = miss_bits | excluded_bits | (shots_bits & ~hit_bits)
+    available = (~shots_bits & ~excluded_bits) & ((1 << TOTAL) - 1)
+
+    # Build directional constraints from hit clusters
+    clusters        = analyse_hit_clusters(unsunk_hit_bits)
+    dir_constraints = {}
+    for cl in clusters:
+        if cl['orientation'] in ('H', 'V'):
+            for r, c in cl['cells']:
+                dir_constraints[(r, c)] = cl['orientation']
 
     for length in remaining_ship_lens:
         for row in range(BOARD):
             for col in range(BOARD):
                 for horiz in (True, False):
                     b = ship_bits(row, col, length, horiz)
-                    if not b:
+                    if not b or (b & blocked):
+                        continue
+                    if b & ~(available | unsunk_hit_bits):
                         continue
 
-                    # Rule 1: No ship cell can be a miss
-                    if b & miss_bits:
+                    # Check directional constraint
+                    mismatch = False
+                    tmp = b
+                    while tmp and not mismatch:
+                        lsb = tmp & (-tmp)
+                        pr, pc = divmod(lsb.bit_length() - 1, BOARD)
+                        con = dir_constraints.get((pr, pc))
+                        if con and con != ('H' if horiz else 'V'):
+                            mismatch = True
+                        tmp &= tmp - 1
+                    if mismatch:
                         continue
 
-                    # Rule 2: All cells must be unknown or a hit
-                    # (can't place ship where another ship was confirmed)
-                    if b & ~(unknown_bits | hit_bits):
-                        continue
+                    hits_cov = bin(b & unsunk_hit_bits).count('1')
+                    weight   = 1.0 + (directional_beta - 1.0) * hits_cov
 
-                    # Valid position — add to heatmap
-                    pos = b
-                    idx = 0
-                    while pos:
-                        lsb = pos & (-pos)
-                        bit_idx = lsb.bit_length() - 1
-                        heatmap[bit_idx] += 1.0
-                        pos &= pos - 1
+                    tmp = b
+                    while tmp:
+                        lsb = tmp & (-tmp)
+                        heatmap[lsb.bit_length() - 1] += weight
+                        tmp &= tmp - 1
 
-    # Zero out already-shot cells (can't shoot there again)
+    # Zero out shot/excluded cells
     for i in range(TOTAL):
-        if shots_bits & (1 << i):
+        if (shots_bits | excluded_bits) & (1 << i):
             heatmap[i] = 0.0
 
     return heatmap.reshape(BOARD, BOARD)
 
 
-# ── PDF Bot player ────────────────────────────────────────────
+# ── Ultimate PDF Bot ──────────────────────────────────────────
 class PDFBot:
     """
-    Stateful PDF bot that plays one full game.
-    Usage:
-        bot = PDFBot(layout_bits, ship_placements)
-        while not bot.game.done:
-            bot.step()
-        print(bot.game.turns)
+    Near-perfect Battleship attacker combining:
+      - Exact joint PDF for <=4 ships
+      - Approximate PDF with directional inference for 5 ships
+      - Information-theoretic lookahead for <=4 ships
+      - Parity filtering in hunt mode
+      - Sunk-adjacency exclusion (tracked by BitGame)
     """
 
     def __init__(self, layout_bits, ship_placements):
         from bitboard import BitGame
-        self.game           = BitGame(layout_bits, ship_placements)
+        self.game            = BitGame(layout_bits, ship_placements)
         self.ship_placements = ship_placements
-        self.ship_bits_list  = []
-        from bitboard import ship_bits as sb
-        for r, c, l, h in ship_placements:
-            self.ship_bits_list.append(sb(r, c, l, h))
+        self.unsunk_lengths  = list(SHIPS)
 
-        self.sunk_lengths   = []      # lengths of sunk ships
-        self.unsunk_lengths = list(SHIPS)  # ship lengths still alive
-
-    def _alive_hit_bits(self):
-        """Bits of cells hit that belong to still-alive ships."""
-        return self.game.hit_bits
+    @property
+    def in_target_mode(self):
+        return self.game.unsunk_hit_bits() != 0
 
     def step(self):
-        """Fire one shot using PDF heuristic."""
         if self.game.done:
             return
 
-        heatmap = compute_heatmap(
-            hit_bits           = self.game.hit_bits,
-            miss_bits          = self.game.miss_bits,
-            shots_bits         = self.game.shots_bits,
-            remaining_ship_lens= self.unsunk_lengths,
-            alive_hit_bits     = self._alive_hit_bits(),
-        )
+        unsunk_hits = self.game.unsunk_hit_bits()
+        n_ships     = len(self.unsunk_lengths)
+        use_exact   = (n_ships <= 4)
 
-        # Pick highest-probability unknown cell
-        # Add tiny random noise to break ties randomly
-        heatmap += np.random.uniform(0, 1e-6, heatmap.shape)
-        idx = int(np.argmax(heatmap))
-        row, col = divmod(idx, BOARD)
+        # ── Compute probability heatmap ────────────────────────
+        if use_exact:
+            heatmap, exact, n_configs = compute_exact_heatmap(
+                hit_bits            = self.game.hit_bits,
+                miss_bits           = self.game.miss_bits,
+                shots_bits          = self.game.shots_bits,
+                excluded_bits       = self.game.excluded_bits,
+                remaining_ship_lens = self.unsunk_lengths,
+                unsunk_hit_bits     = unsunk_hits,
+            )
+        else:
+            heatmap = compute_heatmap(
+                hit_bits            = self.game.hit_bits,
+                miss_bits           = self.game.miss_bits,
+                shots_bits          = self.game.shots_bits,
+                excluded_bits       = self.game.excluded_bits,
+                remaining_ship_lens = self.unsunk_lengths,
+                unsunk_hit_bits     = unsunk_hits,
+            )
+            n_configs = 0
 
+        # ── Parity filter (hunt mode only) ─────────────────────
+        if not self.in_target_mode and self.unsunk_lengths:
+            pmask  = compute_parity_mask(self.unsunk_lengths,
+                                         self.game.shots_bits,
+                                         self.game.excluded_bits)
+            masked = heatmap * pmask
+            if masked.max() > 0:
+                heatmap = masked
+
+        # ── Select action ──────────────────────────────────────
+        if use_exact and n_ships <= 4 and n_configs > 1:
+            # Information-theoretic lookahead: pick shot that minimises
+            # expected remaining configurations (not just argmax probability)
+            try:
+                from lookahead import one_step_lookahead
+                row, col, _ = one_step_lookahead(
+                    heatmap,
+                    self.game.hit_bits, self.game.miss_bits,
+                    self.game.shots_bits, self.game.excluded_bits,
+                    self.unsunk_lengths, unsunk_hits, n_configs
+                )
+            except Exception:
+                heatmap += np.random.uniform(0, 1e-8, heatmap.shape)
+                row, col = divmod(int(np.argmax(heatmap)), BOARD)
+        else:
+            heatmap += np.random.uniform(0, 1e-8, heatmap.shape)
+            row, col  = divmod(int(np.argmax(heatmap)), BOARD)
+
+        # ── Fire ───────────────────────────────────────────────
         hit, sunk_len, done = self.game.shoot(row, col)
-
-        if sunk_len > 0:
+        if sunk_len > 0 and sunk_len in self.unsunk_lengths:
             self.unsunk_lengths.remove(sunk_len)
-            self.sunk_lengths.append(sunk_len)
 
     def play_full_game(self):
-        """Play to completion. Returns total turns taken."""
         while not self.game.done and self.game.turns < TOTAL:
             self.step()
         return self.game.turns
 
 
-# ── Convenience: score one layout ────────────────────────────
+# ── Scoring (used by GA fitness + validate.py) ───────────────
 def score_layout_pdf(layout_bits, ship_placements, n_games=100):
-    """
-    Play n_games against the PDF bot.
-    Returns average shots survived (higher = better layout).
-    """
     total = 0
     for _ in range(n_games):
         bot = PDFBot(layout_bits, ship_placements)
@@ -152,31 +265,29 @@ def score_layout_pdf(layout_bits, ship_placements, n_games=100):
     return total / n_games
 
 
-# ── Batch scoring (for GA fitness, multiprocessing-friendly) ─
 def score_layout_worker(args):
-    """
-    Worker function for multiprocessing.Pool.map().
-    args = (layout_bits, ship_placements, n_games)
-    Returns float score.
-    """
+    """Multiprocessing worker — must be top-level for pickle."""
     layout_bits, ship_placements, n_games = args
     return score_layout_pdf(layout_bits, ship_placements, n_games)
 
 
-# ── Quick self-test ───────────────────────────────────────────
+# ── Self-test ─────────────────────────────────────────────────
 if __name__ == "__main__":
     import time
     from bitboard import random_layout
 
-    print("Testing PDF bot on 10 random layouts (100 games each)...")
+    print("ULTIMATE PDF Bot — testing 5 layouts x 50 games")
+    print("Layers active: Exact PDF + Lookahead + Parity + Exclusion + Directional\n")
+
     scores = []
     t0 = time.time()
-    for i in range(10):
+    for i in range(5):
         bits, placements = random_layout()
-        s = score_layout_pdf(bits, placements, n_games=100)
+        s = score_layout_pdf(bits, placements, n_games=50)
         scores.append(s)
-        print(f"  Layout {i+1}: {s:.1f} shots survived")
+        print(f"  Layout {i+1}: {s:.1f} shots")
 
     elapsed = time.time() - t0
-    print(f"\nAvg: {np.mean(scores):.1f} shots | Time: {elapsed:.1f}s")
-    print(f"Speed: {10*100/elapsed:.0f} games/sec")
+    print(f"\nMean: {np.mean(scores):.1f} shots")
+    print(f"Time: {elapsed:.1f}s | Speed: {5*50/elapsed:.1f} games/sec")
+    print(f"\nTarget: ~30-32 shots (vs ~42 original, ~33 v1 improved)")

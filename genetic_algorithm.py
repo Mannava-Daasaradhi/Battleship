@@ -161,33 +161,44 @@ def init_population(n):
 
 
 # ── Fitness evaluation (parallel) ────────────────────────────
-def evaluate_population(population, n_games, workers):
+def evaluate_population(population, n_games, pool=None):
     """
-    Score all individuals in population using multiprocessing.
-    Returns numpy array of scores (shape: N).
+    Score all individuals. Accepts a persistent pool to avoid
+    respawning workers every generation.
     """
     args = []
     for ind in population:
         bits_result = encode_layout(ind)
         if bits_result is None:
-            # Invalid layout — penalize
-            args.append((0, ind, n_games))
+            args.append(None)  # mark as invalid
         else:
             bits, _ = bits_result
             args.append((bits, ind, n_games))
 
-    if workers > 1:
-        with Pool(workers) as pool:
-            scores = list(tqdm(
-                pool.imap(score_layout_worker, args, chunksize=50),
-                total=len(args),
-                desc="Fitness eval",
-                unit="layout"
-            ))
-    else:
-        scores = [score_layout_worker(a) for a in tqdm(args, desc="Fitness eval")]
+    scores = []
+    valid_args   = [(i, a) for i, a in enumerate(args) if a is not None]
+    invalid_idxs = {i for i, a in enumerate(args) if a is None}
 
-    return np.array(scores, dtype=np.float32)
+    just_args = [a for _, a in valid_args]
+    just_idxs = [i for i, _ in valid_args]
+
+    if pool is not None and just_args:
+        raw = list(tqdm(
+            pool.imap(score_layout_worker, just_args, chunksize=50),
+            total=len(just_args),
+            desc="Fitness eval",
+            unit="layout"
+        ))
+    else:
+        raw = [score_layout_worker(a) for a in tqdm(just_args, desc="Fitness eval")]
+
+    # Reassemble in original order, penalize invalids
+    result = np.zeros(len(args), dtype=np.float32)
+    for idx, score in zip(just_idxs, raw):
+        result[idx] = score
+    # invalids get score of 0 (they die in selection)
+
+    return result
 
 
 # ── Checkpoint I/O ────────────────────────────────────────────
@@ -247,121 +258,133 @@ def run_ga():
     # Resume or fresh start
     start_gen, population, scores, prev_elapsed = load_checkpoint()
 
+    log_path = os.path.join(config.LOG_DIR, "ga_log.csv")
+    write_header = not os.path.exists(log_path) or start_gen == 0
+
+    # Create ONE persistent pool for entire GA run
+    import multiprocessing as mp
+    workers = config.GA_WORKERS
+    pool = None
+    if workers > 1:
+        try:
+            pool = mp.Pool(workers)
+            pool.map(str, range(workers))  # warm up
+            print(f"[GA] ✓ Using {workers} parallel workers")
+        except Exception as e:
+            print(f"[GA] ⚠ Pool failed ({e}) — using single process")
+            if pool:
+                pool.terminate()
+            pool = None
+
     if population is None:
         print(f"\n[GA] ═══ Starting GA (fresh) ═══")
         print(f"  Population : {config.GA_POPULATION:,}")
         print(f"  Generations: {config.GA_GENERATIONS}")
         print(f"  Fitness    : {config.GA_FITNESS_GAMES} PDF games per layout")
-        print(f"  CPU workers: {config.GA_WORKERS}\n")
+        print(f"  Workers    : {workers if pool else 1}\n")
 
         print("[GA] Initializing population...")
         population = init_population(config.GA_POPULATION)
         print("[GA] Evaluating initial fitness...")
-        scores = evaluate_population(population, config.GA_FITNESS_GAMES, config.GA_WORKERS)
+        scores = evaluate_population(population, config.GA_FITNESS_GAMES, pool)
         save_checkpoint(0, population, scores, 0.0)
     else:
         print(f"\n[GA] ═══ Resuming GA from generation {start_gen} ═══\n")
 
-    log_path = os.path.join(config.LOG_DIR, "ga_log.csv")
-    write_header = not os.path.exists(log_path) or start_gen == 0
-
     t_start = time.time()
 
-    with open(log_path, 'a') as log:
-        if write_header:
-            log.write("generation,best_score,mean_score,top10_mean,elapsed_h\n")
+    try:
+        with open(log_path, 'a') as log:
+            if write_header:
+                log.write("generation,best_score,mean_score,top10_mean,elapsed_h\n")
 
-        for gen in range(start_gen + 1, config.GA_GENERATIONS + 1):
-            if _stop_requested:
-                break
+            for gen in range(start_gen + 1, config.GA_GENERATIONS + 1):
+                if _stop_requested:
+                    break
 
-            t_gen = time.time()
+                t_gen = time.time()
 
-            N         = len(population)
-            elite_n   = max(1, int(N * config.GA_ELITE_FRAC))
-            select_n  = max(elite_n + 1, int(N * config.GA_SELECT_FRAC))
+                N         = len(population)
+                elite_n   = max(1, int(N * config.GA_ELITE_FRAC))
+                select_n  = max(elite_n + 1, int(N * config.GA_SELECT_FRAC))
 
-            # ── Selection ────────────────────────────────────
-            ranked_idx = np.argsort(scores)[::-1]    # highest score first
-            elite_idx  = ranked_idx[:elite_n]
-            parent_idx = ranked_idx[:select_n]
+                # ── Selection ────────────────────────────────────
+                ranked_idx = np.argsort(scores)[::-1]
+                elite_idx  = ranked_idx[:elite_n]
+                parent_idx = ranked_idx[:select_n]
 
-            elites  = [population[i] for i in elite_idx]
-            parents = [population[i] for i in parent_idx]
+                elites  = [population[i] for i in elite_idx]
+                parents = [population[i] for i in parent_idx]
 
-            # ── Breed new generation ──────────────────────────
-            children = list(elites)   # elites survive unchanged
+                # ── Breed new generation ──────────────────────────
+                children = list(elites)
 
-            while len(children) < N:
-                pa = random.choice(parents)
-                pb = random.choice(parents)
+                while len(children) < N:
+                    pa = random.choice(parents)
+                    pb = random.choice(parents)
+                    child = crossover(pa, pb)
+                    if child is None:
+                        child = list(pa)
+                    if random.random() < config.GA_MUTATE_PROB:
+                        child = mutate(child)
+                    children.append(child)
 
-                child = crossover(pa, pb)
-                if child is None:
-                    # crossover failed — clone best parent with mutation
-                    child = list(pa)
+                population = children[:N]
 
-                # Mutate with probability
-                if random.random() < config.GA_MUTATE_PROB:
-                    child = mutate(child)
+                # ── Evaluate new generation ───────────────────────
+                new_scores = np.zeros(N, dtype=np.float32)
+                for i in range(elite_n):
+                    new_scores[i] = scores[elite_idx[i]]
 
-                children.append(child)
+                non_elite_pop    = population[elite_n:]
+                non_elite_scores = evaluate_population(
+                    non_elite_pop, config.GA_FITNESS_GAMES, pool
+                )
+                new_scores[elite_n:] = non_elite_scores
+                scores = new_scores
 
-            population = children[:N]
+                # ── Stats ─────────────────────────────────────────
+                best_score    = scores.max()
+                mean_score    = scores.mean()
+                top10_mean    = np.sort(scores)[-10:].mean()
+                gen_time      = time.time() - t_gen
+                total_elapsed = prev_elapsed + (time.time() - t_start)
+                eta_h         = (config.GA_GENERATIONS - gen) * gen_time / 3600
 
-            # ── Evaluate new generation ───────────────────────
-            # Elites keep their old scores (faster)
-            new_scores = np.zeros(N, dtype=np.float32)
-            for i in range(elite_n):
-                new_scores[i] = scores[elite_idx[i]]
+                print(f"Gen {gen:>4}/{config.GA_GENERATIONS} | "
+                      f"best={best_score:.1f} | mean={mean_score:.1f} | "
+                      f"top10={top10_mean:.1f} | "
+                      f"{gen_time:.0f}s/gen | ETA {eta_h:.1f}h")
 
-            non_elite_pop    = population[elite_n:]
-            non_elite_scores = evaluate_population(
-                non_elite_pop, config.GA_FITNESS_GAMES, config.GA_WORKERS
-            )
-            new_scores[elite_n:] = non_elite_scores
-            scores = new_scores
+                log.write(f"{gen},{best_score:.2f},{mean_score:.2f},"
+                          f"{top10_mean:.2f},{total_elapsed/3600:.3f}\n")
+                log.flush()
 
-            # ── Stats ─────────────────────────────────────────
-            best_score   = scores.max()
-            mean_score   = scores.mean()
-            top10_mean   = np.sort(scores)[-10:].mean()
-            gen_time     = time.time() - t_gen
-            total_elapsed= prev_elapsed + (time.time() - t_start)
-            eta_h        = (config.GA_GENERATIONS - gen) * gen_time / 3600
+                if gen % config.GA_SAVE_EVERY == 0 or _stop_requested:
+                    save_checkpoint(gen, population, scores, total_elapsed)
 
-            print(f"Gen {gen:>4}/{config.GA_GENERATIONS} | "
-                  f"best={best_score:.1f} | mean={mean_score:.1f} | "
-                  f"top10={top10_mean:.1f} | "
-                  f"{gen_time:.0f}s/gen | ETA {eta_h:.1f}h")
-
-            log.write(f"{gen},{best_score:.2f},{mean_score:.2f},"
-                      f"{top10_mean:.2f},{total_elapsed/3600:.3f}\n")
-            log.flush()
-
-            # ── Checkpoint ────────────────────────────────────
-            if gen % config.GA_SAVE_EVERY == 0 or _stop_requested:
-                save_checkpoint(gen, population, scores, total_elapsed)
+    finally:
+        # Always close pool cleanly
+        if pool is not None:
+            pool.close()
+            pool.join()
 
     # ── Final save ────────────────────────────────────────────
     final_gen = gen
     save_checkpoint(final_gen, population, scores, prev_elapsed + (time.time() - t_start))
 
-    # ── Extract top 10K and save as grids ────────────────────
-    print(f"\n[GA] Extracting top {config.GA_POPULATION:,} layouts...")
+    # ── Extract top layouts and save as grids ─────────────────
+    print(f"\n[GA] Extracting top layouts...")
     ranked = np.argsort(scores)[::-1]
-    top_layouts = []
-    top_scores  = []
-    top_placements = []
+    top_layouts, top_scores, top_placements = [], [], []
 
     for i in ranked:
-        ind   = population[i]
+        ind    = population[i]
         result = encode_layout(ind)
         if result is None:
             continue
         bits, _ = result
-        grid = bits_to_grid(bits)
-        top_layouts.append(grid)
+        top_layouts.append(bits_to_grid(bits))
         top_scores.append(scores[i])
         top_placements.append(individual_to_json(ind))
 
@@ -369,17 +392,15 @@ def run_ga():
     top_scores  = np.array(top_scores,  dtype=np.float32)
 
     os.makedirs(config.TOP_DIR, exist_ok=True)
-    np.save(os.path.join(config.CKPT_DIR, "ga_top_layouts.npy"),    top_layouts)
-    np.save(os.path.join(config.CKPT_DIR, "ga_top_scores.npy"),     top_scores)
-
+    np.save(os.path.join(config.CKPT_DIR, "ga_top_layouts.npy"), top_layouts)
+    np.save(os.path.join(config.CKPT_DIR, "ga_top_scores.npy"),  top_scores)
     with open(os.path.join(config.CKPT_DIR, "ga_top_placements.json"), 'w') as f:
         json.dump(top_placements, f)
 
     print(f"\n[GA] ═══ GA Complete ═══")
-    print(f"  Generations run : {final_gen}")
-    print(f"  Best score      : {top_scores[0]:.2f} shots survived")
-    print(f"  Mean (top 100)  : {top_scores[:100].mean():.2f} shots survived")
-    print(f"  Saved to        : {config.CKPT_DIR}/ga_top_layouts.npy")
+    print(f"  Generations : {final_gen}")
+    print(f"  Best score  : {top_scores[0]:.2f} shots survived")
+    print(f"  Top-100 mean: {top_scores[:100].mean():.2f} shots survived")
 
     if _stop_requested:
         print("[GA] Stopped early. Re-run to continue from last checkpoint.")

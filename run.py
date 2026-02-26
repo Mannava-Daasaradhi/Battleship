@@ -10,21 +10,22 @@
 #    python run.py visualize    ← Generate all plots
 #    python run.py status       ← Show progress of all phases
 #    python run.py all          ← Run everything in order
-#    python run.py benchmark    ← Quick PDF bot speed test
-#
-#  STOP/RESUME:
-#    Press Ctrl+C at any time — all phases save automatically.
-#    Re-run the same command to continue from where you stopped.
+#    python run.py benchmark    ← PDF bot + MCTS speed test
+#    python run.py mcts_test    ← Quick MCTS vs PDF comparison (5 layouts)
 #
 #  TYPICAL WORKFLOW (GTX 1650, 8GB RAM):
 #    1. python run.py setup
 #    2. python run.py ga          ← run overnight (~16h)
-#    3. python run.py train_rl    ← run second day (~16h) [OPTIONAL]
+#    3. python run.py train_rl    ← run second day (~16h)  [OPTIONAL]
 #    4. python run.py validate    ← run ~3h
 #    5. python run.py visualize
 #
 #  GA + validate alone (no RL) still gives excellent results
 #  and completes in ~20 hours total.
+#
+#  STOP/RESUME:
+#    Press Ctrl+C at any time — all phases save automatically.
+#    Re-run the same command to continue from where you stopped.
 # ============================================================
 
 import os
@@ -36,15 +37,16 @@ import subprocess
 
 def banner():
     print("""
-╔══════════════════════════════════════════════════════════════╗
-║        HYBRID BATTLESHIP AI  —  GTX 1650 Edition            ║
-║                                                              ║
-║  Phase 1 │ Genetic Algorithm  + PDF Bot  (CPU, ~12-24h)     ║
-║  Phase 2 │ RL Self-Play Training         (GPU, ~12-24h)     ║
-║  Phase 3 │ Dual Validation               (CPU+GPU, ~2-4h)   ║
-║                                                              ║
-║  Result  │ Top 10,000 hardest-to-sink layouts               ║
-╚══════════════════════════════════════════════════════════════╝
+╔══════════════════════════════════════════════════════════════════╗
+║         HYBRID BATTLESHIP AI  —  Ultimate Edition               ║
+║                                                                  ║
+║  Phase 1 │ Genetic Algorithm  + PDF Bot  (CPU, ~12-24h)         ║
+║  Phase 2 │ RL Self-Play Training         (GPU, ~12-24h)         ║
+║  Phase 3 │ Dual Validation               (CPU+GPU, ~2-4h)       ║
+║                                                                  ║
+║  Attacker │ Exact PDF + Lookahead + MCTS (near-perfect)         ║
+║  Result   │ Top 10,000 hardest-to-sink layouts                  ║
+╚══════════════════════════════════════════════════════════════════╝
 """)
 
 
@@ -85,18 +87,16 @@ def cmd_setup():
     for d in [config.DATA_DIR, config.CKPT_DIR, config.LOG_DIR, config.TOP_DIR]:
         os.makedirs(d, exist_ok=True)
 
-    # Quick PDF bot speed test
-    print("\n[Setup] Testing PDF bot speed...")
+    print("\n[Setup] Running benchmark...")
     cmd_benchmark(quick=True)
-
     print("\n[Setup] ✓ Ready! Start with: python run.py ga")
 
 
 # ── GA ───────────────────────────────────────────────────────
 def cmd_ga():
     print("── Phase 1: Genetic Algorithm + PDF Bot ───────────────")
-    print("  Breeds 10,000 layouts over 500 generations.")
-    print("  PDF bot is the fitness judge — zero training needed.")
+    print("  Breeds layouts over generations using the ultimate PDF bot")
+    print("  (Exact PDF + Lookahead + Parity + Exclusion) as fitness judge.")
     print("  Ctrl+C saves. Re-run to continue.\n")
     from genetic_algorithm import run_ga
     run_ga()
@@ -105,8 +105,7 @@ def cmd_ga():
 # ── RL training ──────────────────────────────────────────────
 def cmd_train_rl():
     print("── Phase 2: RL Model Training ─────────────────────────")
-    print("  Self-play with PDF-bot warmup. Optional but improves")
-    print("  final validation quality.")
+    print("  Dueling DQN with Target Network + Double DQN + PER.")
     print("  Ctrl+C saves. Re-run to continue.\n")
     from train_rl import train_rl
     train_rl()
@@ -146,17 +145,16 @@ def cmd_status():
 
     print("── Status ──────────────────────────────────────────────\n")
 
-    # GPU
     try:
         import torch
         if torch.cuda.is_available():
             print(f"GPU      : {torch.cuda.get_device_name(0)}")
         else:
             print("GPU      : Not available (CPU mode)")
-    except:
+    except Exception:
         print("GPU      : PyTorch not found")
 
-    # Phase 1 - GA
+    # Phase 1 — GA
     if os.path.exists(config.GA_CKPT_FILE):
         with open(config.GA_CKPT_FILE) as f:
             state = json.load(f)
@@ -170,7 +168,7 @@ def cmd_status():
     else:
         print("GA       : Not started")
 
-    # Phase 2 - RL
+    # Phase 2 — RL
     if os.path.exists(config.RL_TRAIN_FILE):
         with open(config.RL_TRAIN_FILE) as f:
             state = json.load(f)
@@ -180,24 +178,25 @@ def cmd_status():
     else:
         print("RL train : Not started  (optional)")
 
-    # Phase 3 - Validation
-    val_progress = os.path.join(config.CKPT_DIR, "val_progress.json")
+    # Phase 3 — Validation
     if os.path.exists(config.TOP_LAYOUTS_FILE):
         layouts = np.load(config.TOP_LAYOUTS_FILE)
         scores  = np.load(config.TOP_SCORES_FILE)
         print(f"Validate : ✓ Complete — {len(layouts):,} layouts | "
               f"best combined={scores[0]:.4f}")
-    elif os.path.exists(val_progress):
-        with open(val_progress) as f:
-            vp = json.load(f)
-        print(f"Validate : In progress — {vp['n_processed']:,} scored")
     else:
-        print("Validate : Not started")
+        val_progress = os.path.join(config.CKPT_DIR, "val_progress.json")
+        if os.path.exists(val_progress):
+            with open(val_progress) as f:
+                vp = json.load(f)
+            print(f"Validate : In progress — {vp['n_processed']:,} scored")
+        else:
+            print("Validate : Not started")
 
     # GA intermediate results
     ga_top = os.path.join(config.CKPT_DIR, "ga_top_layouts.npy")
     if os.path.exists(ga_top):
-        layouts = np.load(ga_top)
+        layouts   = np.load(ga_top)
         ga_scores = np.load(os.path.join(config.CKPT_DIR, "ga_top_scores.npy"))
         print(f"GA output: {len(layouts):,} layouts | "
               f"best PDF score={ga_scores[0]:.1f}")
@@ -217,14 +216,16 @@ def cmd_status():
 
 # ── Benchmark ────────────────────────────────────────────────
 def cmd_benchmark(quick=False):
-    import time, numpy as np
+    import time
+    import numpy as np
+    import config
     from bitboard import random_layout
     from pdf_bot import score_layout_pdf
 
-    n_layouts = 5 if quick else 20
-    n_games   = 20 if quick else 100
+    n_layouts = 3 if quick else 10
+    n_games   = 10 if quick else 50
 
-    print(f"  Running {n_layouts} layouts × {n_games} games each...")
+    print(f"  PDF Bot benchmark: {n_layouts} layouts × {n_games} games each...")
     scores = []
     t0     = time.time()
     for i in range(n_layouts):
@@ -237,15 +238,56 @@ def cmd_benchmark(quick=False):
     elapsed = time.time() - t0
     total_games = n_layouts * n_games
     gps  = total_games / elapsed
-    print(f"\n  Avg score    : {np.mean(scores):.1f} shots")
-    print(f"  Total time   : {elapsed:.1f}s")
-    print(f"  Speed        : {gps:.0f} games/sec")
+    print(f"\n  Mean attacker shots : {np.mean(scores):.1f}")
+    print(f"  Speed               : {gps:.0f} games/sec")
 
-    # Estimate GA time
-    ga_games = config.GA_POPULATION * config.GA_FITNESS_GAMES * config.GA_GENERATIONS
-    est_h    = ga_games / gps / config.GA_WORKERS / 3600
-    print(f"\n  Estimated GA time ({config.GA_GENERATIONS} gens, "
-          f"{config.GA_WORKERS} workers): {est_h:.1f}h")
+    if not quick:
+        ga_games = config.GA_POPULATION * config.GA_FITNESS_GAMES * config.GA_GENERATIONS
+        est_h    = ga_games / gps / config.GA_WORKERS / 3600
+        print(f"\n  Estimated GA time   : {est_h:.1f}h "
+              f"({config.GA_GENERATIONS} gens, {config.GA_WORKERS} workers)")
+
+
+# ── MCTS test ────────────────────────────────────────────────
+def cmd_mcts_test():
+    """Quick comparison: PDF bot vs MCTS bot on 5 layouts."""
+    print("── MCTS vs PDF Bot Comparison ──────────────────────────")
+    print("  Running 5 layouts × 20 games each for both bots...\n")
+
+    import numpy as np
+    import time
+    from bitboard import random_layout
+    from pdf_bot import score_layout_pdf
+    from mcts_bot import MCTSBot
+
+    pdf_scores  = []
+    mcts_scores = []
+
+    for i in range(5):
+        bits, placements = random_layout()
+
+        # PDF bot
+        pdf_avg = score_layout_pdf(bits, placements, n_games=20)
+        pdf_scores.append(pdf_avg)
+
+        # MCTS bot
+        t0 = time.time()
+        turns_list = []
+        for _ in range(20):
+            bot   = MCTSBot(n_iterations=150, time_budget_ms=120)
+            turns = bot.play_full_game(bits, placements)
+            turns_list.append(turns)
+        mcts_avg = np.mean(turns_list)
+        mcts_scores.append(mcts_avg)
+        elapsed  = time.time() - t0
+
+        gain = pdf_avg - mcts_avg
+        print(f"  Layout {i+1}: PDF={pdf_avg:.1f}  MCTS={mcts_avg:.1f}  "
+              f"gain={gain:+.1f}  ({elapsed:.0f}s)")
+
+    print(f"\n  Overall PDF  : {np.mean(pdf_scores):.1f} shots")
+    print(f"  Overall MCTS : {np.mean(mcts_scores):.1f} shots")
+    print(f"  MCTS gain    : {np.mean(pdf_scores)-np.mean(mcts_scores):+.1f} shots per game")
 
 
 # ── All ──────────────────────────────────────────────────────
@@ -268,37 +310,38 @@ def cmd_all():
 def cmd_help():
     print("""
 Commands:
-  python run.py setup       Check hardware, install deps, speed-test PDF bot
+  python run.py setup       Check hardware, install deps, speed-test
   python run.py ga          Phase 1: Genetic Algorithm (CPU) — main optimizer
   python run.py train_rl    Phase 2: RL training (GPU) — optional enhancer
   python run.py validate    Phase 3: Score GA results with both attackers
   python run.py visualize   Generate plots and images
   python run.py status      Show progress of each phase
   python run.py benchmark   Test PDF bot speed on your machine
+  python run.py mcts_test   Compare PDF bot vs MCTS bot (5 layouts)
   python run.py all         Run all phases automatically
 
-Recommended order for 24-hour result (GA only):
+Recommended order — fast path (24h, no RL):
   python run.py setup
-  python run.py ga          ← ~16 hours on your CPU
-  python run.py validate    ← ~3 hours (PDF-only, no RL needed)
+  python run.py ga          ← ~16 hours
+  python run.py validate    ← ~3 hours (PDF-only validation)
   python run.py visualize
 
-Full hybrid (48-hour, best quality):
+Full pipeline (48h, best quality):
   python run.py ga          ← Phase 1 overnight
   python run.py train_rl    ← Phase 2 next day
   python run.py validate    ← Phase 3
   python run.py visualize
 
-Stop any phase with Ctrl+C — it saves and you can resume later.
+Stop any phase with Ctrl+C — saves automatically, resume by re-running.
 
 Output files:
-  top_layouts/top_10000.npy         ← final top 10K layouts (shape: 10000,10,10)
+  top_layouts/top_10000.npy         ← final top 10K layouts (10000,10,10)
   top_layouts/top_10000_scores.npy  ← combined score per layout
-  top_layouts/top_10000_meta.json   ← stats about the run
+  top_layouts/top_10000_meta.json   ← run statistics
   top_layouts/top_layouts.png       ← visual grid of top 20
   top_layouts/heatmap.png           ← cell occupation frequency
-  logs/ga_curve.png                 ← GA convergence over generations
-  logs/rl_curve.png                 ← RL training loss & turns
+  logs/ga_curve.png                 ← GA convergence
+  logs/rl_curve.png                 ← RL training progress
 """)
 
 
@@ -311,6 +354,7 @@ COMMANDS = {
     "visualize": cmd_visualize,
     "status":    cmd_status,
     "benchmark": cmd_benchmark,
+    "mcts_test": cmd_mcts_test,
     "all":       cmd_all,
     "help":      cmd_help,
     "--help":    cmd_help,
